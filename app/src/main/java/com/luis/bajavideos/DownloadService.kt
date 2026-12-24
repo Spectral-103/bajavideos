@@ -49,6 +49,8 @@ class DownloadService : Service() {
         notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, "Descargas", NotificationManager.IMPORTANCE_LOW)
         )
+        // Si la app se cerró a media descarga, quedan avisos de progreso que ya no avanzan.
+        notifications.activeNotifications.filter { it.isOngoing }.forEach { notifications.cancel(it.id) }
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BajaVideos:descarga")
             .apply { setReferenceCounted(false) }
