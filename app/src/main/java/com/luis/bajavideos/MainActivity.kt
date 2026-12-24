@@ -253,7 +253,7 @@ class MainActivity : Activity() {
                 val html = runCatching { JSONTokener(json).nextValue() as? String }.getOrNull()
                 val found = if (html == null) emptyList() else VideoFinder.find(html, url)
                 runOnUiThread {
-                    if (pageUrl == url) found.forEach { addVideo(Video(it, refererFor(it), userAgent)) }
+                    if (pageUrl == url) found.forEach { addVideo(Video(it, refererFor(it), userAgent, requested = false)) }
                 }
             }
         }
@@ -267,9 +267,16 @@ class MainActivity : Activity() {
 
     private fun addVideo(video: Video) {
         if (isDestroyed) return
-        val same = (0 until adapter.count).any { adapter.getItem(it)?.url == video.url }
-        if (same) return
-        adapter.add(video)
+        val index = (0 until adapter.count).firstOrNull { adapter.getItem(it)?.url == video.url }
+        if (index == null) {
+            adapter.add(video)
+        } else {
+            // Si ya estaba por el HTML, la petición real trae el Referer exacto y lo reemplaza.
+            val old = adapter.getItem(index) ?: return
+            if (old.requested || !video.requested) return
+            adapter.remove(old)
+            adapter.insert(video, index)
+        }
         showStatus()
     }
 
@@ -320,7 +327,8 @@ class MainActivity : Activity() {
 
         fun show(video: Video) {
             val stream = video.kind == MediaKind.STREAM
-            val detail = if (stream) "Streaming, aún no soportado" else Uri.parse(video.url).host
+            val origin = if (video.requested) "pedido por la página" else "del HTML, dale play para confirmarlo"
+            val detail = if (stream) "Streaming, aún no soportado" else "${Uri.parse(video.url).host} · $origin"
             label.text = "${video.name}\n$detail"
             preview.visibility = if (stream) View.GONE else View.VISIBLE
             preview.setOnClickListener { startActivity(PreviewActivity.intent(context, video)) }

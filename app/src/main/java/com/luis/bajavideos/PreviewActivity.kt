@@ -1,25 +1,38 @@
 package com.luis.bajavideos
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import android.graphics.Color
 import android.os.Bundle
-import android.text.format.DateUtils
-import android.view.Gravity
-import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.MediaController
-import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.VideoView
+import org.json.JSONObject
 
-/** Reproduce un video detectado para comprobar que es el correcto antes de bajarlo. */
+private const val READY = "listo:"
+private const val FAILED = "error:"
+
+/**
+ * Reproduce un video detectado para comprobar que es el correcto antes de bajarlo.
+ * Usa un WebView para pedirlo con el mismo motor, cookies y Referer que la página.
+ */
 class PreviewActivity : Activity() {
+    private lateinit var info: TextView
+    private var web: WebView? = null
+    private var networkError: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,13 +45,9 @@ class PreviewActivity : Activity() {
         }
         val video = Video(url, intent.getStringExtra(REFERER), userAgent, name = name)
 
-        val info = TextView(this).apply { text = "Cargando video..." }
-        val progress = ProgressBar(this)
-        val player = VideoView(this)
-        val stage = FrameLayout(this).apply {
-            addView(player, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
-            addView(progress, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
-        }
+        info = TextView(this).apply { text = "Cargando video..." }
+        val player = createPlayer(video)
+        web = player
         val buttons = LinearLayout(this).apply {
             addView(Button(context).apply {
                 text = "Cerrar"
@@ -56,7 +65,7 @@ class PreviewActivity : Activity() {
             setPadding(pad, pad, pad, pad)
             addView(TextView(context).apply { text = name })
             addView(info)
-            addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(player, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(buttons)
         }
         // El margen de las barras del sistema va aparte para no perder el padding.
@@ -65,21 +74,95 @@ class PreviewActivity : Activity() {
             addView(content, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         })
 
-        player.setMediaController(MediaController(this).apply { setAnchorView(player) })
-        player.setOnPreparedListener { media ->
-            progress.visibility = View.GONE
-            val size = "${media.videoWidth}x${media.videoHeight}"
-            val duration = media.duration
-            info.text =
-                if (duration > 0) "$size · ${DateUtils.formatElapsedTime(duration / 1000L)}" else size
-            player.start()
+        player.loadDataWithBaseURL(video.referer, playerHtml(video), "text/html", "utf-8", null)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web?.onResume()
+    }
+
+    override fun onPause() {
+        web?.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        web?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
         }
-        player.setOnErrorListener { _, _, _ ->
-            progress.visibility = View.GONE
-            info.text = "No se pudo reproducir aquí. El enlace pudo caducar o el formato no es compatible."
-            true
+        web = null
+        super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createPlayer(video: Video) = WebView(this).apply {
+        setBackgroundColor(Color.BLACK)
+        settings.javaScriptEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.userAgentString = video.userAgent
+        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        webChromeClient = object : WebChromeClient() {
+            // La página del reproductor avisa su estado cambiando el título.
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                when {
+                    title == null -> return
+                    title.startsWith(READY) -> info.text = title.removePrefix(READY)
+                    title.startsWith(FAILED) -> showError(title.removePrefix(FAILED))
+                }
+            }
         }
-        player.setVideoURI(Uri.parse(video.url), video.headers())
+        webViewClient = object : WebViewClient() {
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                if (request.url.lastPathSegment == "favicon.ico") return
+                networkError = "el servidor respondió ${response.statusCode}"
+                showError("")
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.url.lastPathSegment == "favicon.ico") return
+                networkError = error.description.toString()
+                showError("")
+            }
+        }
+    }
+
+    /** El error de red es más preciso que el del reproductor, así que tiene prioridad. */
+    private fun showError(playerError: String) {
+        info.text = "No se pudo reproducir: ${networkError ?: playerError}.\n" +
+            "Regresa, dale play al video en la página y prueba el que diga \"pedido por la página\"."
+    }
+
+    private fun playerHtml(video: Video): String {
+        // "unsafe-url" manda el Referer guardado tal cual, sin recortarlo.
+        val policy = if (video.referer == null) "no-referrer" else "unsafe-url"
+        // JSONObject.quote también escapa "</", así la URL no puede cerrar el script.
+        val source = JSONObject.quote(video.url)
+        return """
+            <!DOCTYPE html><html><head>
+            <meta name="referrer" content="$policy">
+            <meta name="viewport" content="width=device-width">
+            <style>html,body{margin:0;height:100%;background:#000}video{width:100%;height:100%}</style>
+            </head><body>
+            <video id="v" controls autoplay playsinline controlslist="nofullscreen nodownload"></video>
+            <script>
+            var v = document.getElementById('v');
+            v.onloadedmetadata = function () {
+              var t = Math.floor(v.duration), s = t % 60;
+              var size = v.videoWidth + 'x' + v.videoHeight;
+              document.title = '$READY' + size +
+                (isFinite(t) ? ' · ' + Math.floor(t / 60) + ':' + (s < 10 ? '0' : '') + s : '');
+            };
+            v.onerror = function () {
+              var names = {2: 'se cortó la conexión', 3: 'el video está dañado', 4: 'enlace no válido o formato no compatible'};
+              document.title = '$FAILED' + (names[v.error.code] || 'error desconocido');
+            };
+            v.src = $source;
+            </script></body></html>
+        """.trimIndent()
     }
 
     companion object {

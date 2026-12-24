@@ -30,7 +30,10 @@ object VideoFinder {
         // Algunos sitios guardan las URLs dentro de JSON: https:\/\/...
         val clean = html.replace("\\/", "/").replace("&amp;", "&")
         return quoted.findAll(clean)
-            .mapNotNull { runCatching { base.resolve(it.groupValues[1]).toString() }.getOrNull() }
+            .map { it.groupValues[1] }
+            // "function/0/https://..." y similares no son enlaces reales: el sitio los cambia al dar play.
+            .filter { it.startsWith("http", ignoreCase = true) || "://" !in it.substringBefore('?') }
+            .mapNotNull { runCatching { base.resolve(it).toString() }.getOrNull() }
             .filter { it.startsWith("https://") }
             .distinct()
             .toList()

@@ -14,6 +14,8 @@ data class Video(
     val userAgent: String,
     val kind: MediaKind = MediaKind.VIDEO,
     val name: String = VideoFinder.fileName(url),
+    /** true si la página lo pidió por red; false si solo aparece escrito en el HTML. */
+    val requested: Boolean = true,
 ) {
     /** Los mismos encabezados que mandó el WebView. Las cookies se leen al momento de usarlas. */
     fun headers(): Map<String, String> = buildMap {
