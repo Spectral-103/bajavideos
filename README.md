@@ -1,6 +1,6 @@
 # BajaVideos
 
-App Android para descargar videos MP4/WebM directos. Úsala solo con contenido propio,
+App Android para detectar, ver y descargar videos MP4/WebM. Úsala solo con contenido propio,
 con permiso del autor o con licencia que permita descargarlo.
 
 ## Obtener el APK con GitHub
@@ -11,6 +11,15 @@ con permiso del autor o con licencia que permita descargarlo.
 
 También puedes abrir la carpeta con Android Studio y darle Run.
 
+## Cómo se usa
+1. Pega un enlace y toca Abrir, o comparte el enlace a BajaVideos desde otra app.
+2. Navega en la página y dale play al video.
+3. Los videos detectados aparecen abajo. "Ver" los reproduce dentro de la app;
+   tocar el nombre los descarga en la carpeta Descargas.
+
+La descarga usa el User-Agent, el Referer y las cookies de la sesión del WebView.
+
 ## Límites de esta versión
-- Solo enlaces https y videos MP4/WebM que aparezcan en el HTML de la página.
-- No descarga HLS/DASH, videos cargados con JavaScript ni contenido con DRM.
+- Solo https y videos MP4/WebM.
+- HLS/DASH (.m3u8/.mpd) se muestra como "streaming, aún no soportado".
+- No detecta videos servidos solo como blob ni descarga contenido con DRM.
