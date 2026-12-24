@@ -26,26 +26,27 @@ private const val READY = "listo:"
 private const val FAILED = "error:"
 
 /**
- * Reproduce un video detectado para comprobar que es el correcto antes de bajarlo.
+ * Muestra un video o imagen detectado para comprobar que es el correcto antes de bajarlo.
  * Usa un WebView para pedirlo con el mismo motor, cookies y Referer que la página.
  */
 class PreviewActivity : Activity() {
     private lateinit var info: TextView
     private var web: WebView? = null
     private var networkError: String? = null
+    private var image = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val url = intent.getStringExtra(URL)
-        val userAgent = intent.getStringExtra(USER_AGENT)
-        val name = intent.getStringExtra(NAME)
-        if (url == null || userAgent == null || name == null) {
+        @Suppress("DEPRECATION")
+        val video = intent.getSerializableExtra(VIDEO) as? Video
+        if (video == null) {
             finish()
             return
         }
-        val video = Video(url, intent.getStringExtra(REFERER), userAgent, name = name)
 
-        info = TextView(this).apply { text = "Cargando video..." }
+        image = video.kind == MediaKind.IMAGE
+
+        info = TextView(this).apply { text = "Cargando..." }
         val player = createPlayer(video)
         web = player
         val buttons = LinearLayout(this).apply {
@@ -55,7 +56,10 @@ class PreviewActivity : Activity() {
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(Button(context).apply {
                 text = "Descargar"
-                setOnClickListener { video.download(context) }
+                setOnClickListener {
+                    DownloadService.start(context, video)
+                    finish() // deja de pedir el video: algunos sitios limitan las conexiones
+                }
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
@@ -63,7 +67,7 @@ class PreviewActivity : Activity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
-            addView(TextView(context).apply { text = name })
+            addView(TextView(context).apply { text = video.name })
             addView(info)
             addView(player, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(buttons)
@@ -132,8 +136,9 @@ class PreviewActivity : Activity() {
 
     /** El error de red es más preciso que el del reproductor, así que tiene prioridad. */
     private fun showError(playerError: String) {
-        info.text = "No se pudo reproducir: ${networkError ?: playerError}.\n" +
-            "Regresa, dale play al video en la página y prueba el que diga \"pedido por la página\"."
+        val advice = if (image) "" else
+            "\nRegresa, dale play al video en la página y prueba el que diga \"pedido por la página\"."
+        info.text = "No se pudo mostrar: ${networkError ?: playerError}.$advice"
     }
 
     private fun playerHtml(video: Video): String {
@@ -141,6 +146,19 @@ class PreviewActivity : Activity() {
         val policy = if (video.referer == null) "no-referrer" else "unsafe-url"
         // JSONObject.quote también escapa "</", así la URL no puede cerrar el script.
         val source = JSONObject.quote(video.url)
+        if (video.kind == MediaKind.IMAGE) return """
+            <!DOCTYPE html><html><head>
+            <meta name="referrer" content="$policy">
+            <meta name="viewport" content="width=device-width">
+            <style>html,body{margin:0;height:100%;background:#000}img{width:100%;height:100%;object-fit:contain}</style>
+            </head><body><img id="i">
+            <script>
+            var i = document.getElementById('i');
+            i.onload = function () { document.title = '$READY' + i.naturalWidth + 'x' + i.naturalHeight; };
+            i.onerror = function () { document.title = '$FAILED' + 'enlace no válido'; };
+            i.src = $source;
+            </script></body></html>
+        """.trimIndent()
         return """
             <!DOCTYPE html><html><head>
             <meta name="referrer" content="$policy">
@@ -166,16 +184,9 @@ class PreviewActivity : Activity() {
     }
 
     companion object {
-        private const val URL = "url"
-        private const val REFERER = "referer"
-        private const val USER_AGENT = "userAgent"
-        private const val NAME = "name"
+        private const val VIDEO = "video"
 
         fun intent(context: Context, video: Video): Intent =
-            Intent(context, PreviewActivity::class.java)
-                .putExtra(URL, video.url)
-                .putExtra(REFERER, video.referer)
-                .putExtra(USER_AGENT, video.userAgent)
-                .putExtra(NAME, video.name)
+            Intent(context, PreviewActivity::class.java).putExtra(VIDEO, video)
     }
 }

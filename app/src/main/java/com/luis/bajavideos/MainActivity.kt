@@ -1,10 +1,12 @@
 package com.luis.bajavideos
 
 import android.annotation.SuppressLint
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -30,11 +32,34 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONTokener
 import kotlin.concurrent.thread
 
 private const val MAX_HTML = 3_000_000
+// Los pone cada petición por su cuenta, no se copian de la original.
+private val OWN_HEADERS = setOf("range", "if-range", "cookie", "accept-encoding", "user-agent", "referer", "host")
 private const val LOADING = "Cargando página..."
+private const val NO_IMAGES = "No encontré imágenes grandes en esta página."
+
+/** Portadas primero y luego las imágenes visibles, sin iconos. Devuelve [[url, detalle], ...]. */
+private const val FIND_IMAGES = """
+(function () {
+  var found = [];
+  function add(url, detail) {
+    try { url = new URL(url, document.baseURI).href; } catch (e) { return; }
+    if (url.indexOf('https://') === 0) found.push([url, detail]);
+  }
+  document.querySelectorAll('video[poster]').forEach(function (v) { add(v.getAttribute('poster'), 'Portada'); });
+  document.querySelectorAll('meta[property="og:image"],meta[name="twitter:image"]')
+    .forEach(function (m) { if (m.content) add(m.content, 'Portada'); });
+  document.querySelectorAll('img').forEach(function (i) {
+    if (i.naturalWidth >= 150 && i.naturalHeight >= 150)
+      add(i.currentSrc || i.src, i.naturalWidth + 'x' + i.naturalHeight);
+  });
+  return found.slice(0, 300);
+})()
+"""
 private const val NO_VIDEOS = "Aún no hay videos. Dale play en la página para detectarlos."
 
 class MainActivity : Activity() {
@@ -42,7 +67,11 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var web: WebView
     private lateinit var list: ListView
-    private lateinit var adapter: VideoAdapter
+    private lateinit var videos: VideoAdapter
+    private lateinit var images: VideoAdapter
+    private lateinit var videosTab: Button
+    private lateinit var imagesTab: Button
+    private var showingImages = false
 
     // Se leen desde los hilos de red del WebView, donde no se puede tocar el WebView.
     private lateinit var userAgent: String
@@ -66,9 +95,17 @@ class MainActivity : Activity() {
         }
         val pad = (12 * resources.displayMetrics.density).toInt()
         status = TextView(this).apply { setPadding(pad, pad / 2, pad, pad / 2) }
-        adapter = VideoAdapter()
+        videos = VideoAdapter()
+        images = VideoAdapter()
+        videosTab = Button(this).apply { setOnClickListener { selectTab(false) } }
+        imagesTab = Button(this).apply {
+            setOnClickListener {
+                selectTab(true)
+                findImages() // vuelve a buscar: muchas cargan al bajar por la página
+            }
+        }
         list = ListView(this).apply {
-            this.adapter = this@MainActivity.adapter
+            adapter = videos
             visibility = View.GONE
             setOnItemClickListener { _, _, position, _ -> onVideoTapped(position) }
         }
@@ -82,10 +119,17 @@ class MainActivity : Activity() {
                 addView(go)
             })
             addView(web, LinearLayout.LayoutParams(MATCH_PARENT, 0, 2f))
+            addView(LinearLayout(context).apply {
+                addView(videosTab, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(imagesTab, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
             addView(status)
             addView(list, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
         showStatus()
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
 
         handleShare(intent)
     }
@@ -165,12 +209,16 @@ class MainActivity : Activity() {
         // Enlaces que el sitio entrega como archivo, aunque la URL no diga .mp4.
         setDownloadListener { url, _, disposition, mimeType, _ ->
             val name = URLUtil.guessFileName(url, disposition, mimeType)
-            val isVideo = mimeType.orEmpty().startsWith("video/") ||
-                VideoFinder.kindOf(name) == MediaKind.VIDEO
-            if (isVideo && url.startsWith("https://")) {
-                addVideo(Video(url, refererFor(url), userAgent, name = name))
+            val type = mimeType.orEmpty()
+            val kind = when {
+                type.startsWith("video/") -> MediaKind.VIDEO
+                type.startsWith("image/") -> MediaKind.IMAGE
+                else -> VideoFinder.kindOf(name)
+            }
+            if (kind != null && url.startsWith("https://")) {
+                addVideo(Video(url, refererFor(url), userAgent, kind, name, detail = "Archivo"))
             } else {
-                Toast.makeText(context, "Ese archivo no es un video compatible", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Ese archivo no es un video ni una imagen", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -215,6 +263,7 @@ class MainActivity : Activity() {
             if (message == LOADING) message = NO_VIDEOS
             showStatus()
             findInHtml(url)
+            findImages()
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
@@ -230,11 +279,16 @@ class MainActivity : Activity() {
     private fun inspect(request: WebResourceRequest) {
         val url = request.url.toString().substringBefore('#')
         if (!url.startsWith("https://")) return
-        val kind = VideoFinder.kindOf(url) ?: return
-        val sent = request.requestHeaders.orEmpty().entries
-            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+        if (request.method != "GET") return
+        val headers = request.requestHeaders.orEmpty()
+        // El reproductor pide por rangos: así se reconocen videos sin extensión en el enlace.
+        val hidden = headers.keys.any { it.equals("Range", ignoreCase = true) } && VideoFinder.mayHideVideo(url)
+        val kind = VideoFinder.kindOf(url) ?: if (hidden) MediaKind.VIDEO else return
+        if (kind == MediaKind.IMAGE) return // las imágenes se buscan en la página, para no listar iconos
+        val sent = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
         val referer = sent ?: if (request.isForMainFrame) null else refererFor(url)
-        val video = Video(url, referer, userAgent, kind)
+        val extra = HashMap(headers.filterKeys { it.lowercase() !in OWN_HEADERS })
+        val video = Video(url, referer, userAgent, kind, extraHeaders = extra)
         runOnUiThread { addVideo(video) }
     }
 
@@ -253,20 +307,46 @@ class MainActivity : Activity() {
                 val html = runCatching { JSONTokener(json).nextValue() as? String }.getOrNull()
                 val found = if (html == null) emptyList() else VideoFinder.find(html, url)
                 runOnUiThread {
-                    if (pageUrl == url) found.forEach { addVideo(Video(it, refererFor(it), userAgent, requested = false)) }
+                    if (pageUrl == url) found.forEach {
+                        val kind = VideoFinder.kindOf(it) ?: MediaKind.VIDEO
+                        addVideo(Video(it, refererFor(it), userAgent, kind, requested = false))
+                    }
                 }
             }
         }
     }
 
+    private fun findImages() {
+        val page = pageUrl
+        web.evaluateJavascript(FIND_IMAGES) { json ->
+            if (isDestroyed || pageUrl != page) return@evaluateJavascript
+            val found = runCatching { JSONArray(json) }.getOrNull() ?: return@evaluateJavascript
+            for (i in 0 until found.length()) {
+                val item = found.getJSONArray(i)
+                val url = item.getString(0).substringBefore('#')
+                addVideo(Video(url, refererFor(url), userAgent, MediaKind.IMAGE, detail = item.getString(1)))
+            }
+        }
+    }
+
+    private fun selectTab(forImages: Boolean) {
+        showingImages = forImages
+        list.adapter = if (forImages) images else videos
+        showStatus()
+    }
+
     private fun resetVideos() {
-        adapter.clear()
+        videos.clear()
+        images.clear()
         message = LOADING
         showStatus()
     }
 
-    private fun addVideo(video: Video) {
+    private fun addVideo(detected: Video) {
         if (isDestroyed) return
+        val video = if (detected.name != null) detected
+        else detected.copy(name = VideoFinder.nameFromTitle(web.title))
+        val adapter = if (video.kind == MediaKind.IMAGE) images else videos
         val index = (0 until adapter.count).firstOrNull { adapter.getItem(it)?.url == video.url }
         if (index == null) {
             adapter.add(video)
@@ -286,17 +366,27 @@ class MainActivity : Activity() {
     }
 
     private fun showStatus() {
-        val count = adapter.count
-        list.visibility = if (count == 0) View.GONE else View.VISIBLE
-        status.text = if (count == 0) message else "Detectados: $count · toca uno para descargarlo"
+        videosTab.text = "Videos (${videos.count})"
+        imagesTab.text = "Imágenes (${images.count})"
+        videosTab.isSelected = !showingImages
+        imagesTab.isSelected = showingImages
+        videosTab.alpha = if (showingImages) 0.5f else 1f
+        imagesTab.alpha = if (showingImages) 1f else 0.5f
+        val empty = (if (showingImages) images else videos).count == 0
+        list.visibility = if (empty) View.GONE else View.VISIBLE
+        status.text = when {
+            !empty -> "Toca uno para descargarlo, o Ver para revisarlo antes"
+            showingImages && message == NO_VIDEOS -> NO_IMAGES
+            else -> message
+        }
     }
 
     private fun onVideoTapped(position: Int) {
-        val video = adapter.getItem(position) ?: return
-        if (video.kind == MediaKind.STREAM) {
-            Toast.makeText(this, "Streaming, aún no soportado", Toast.LENGTH_SHORT).show()
+        val video = (if (showingImages) images else videos).getItem(position) ?: return
+        if (video.kind == MediaKind.DASH) {
+            Toast.makeText(this, "Streaming DASH, aún no soportado", Toast.LENGTH_SHORT).show()
         } else {
-            video.download(this)
+            DownloadService.start(this, video)
         }
     }
 
@@ -326,11 +416,17 @@ class MainActivity : Activity() {
         }
 
         fun show(video: Video) {
-            val stream = video.kind == MediaKind.STREAM
+            val dash = video.kind == MediaKind.DASH
+            val host = Uri.parse(video.url).host
             val origin = if (video.requested) "pedido por la página" else "del HTML, dale play para confirmarlo"
-            val detail = if (stream) "Streaming, aún no soportado" else "${Uri.parse(video.url).host} · $origin"
+            val detail = when (video.kind) {
+                MediaKind.VIDEO -> "$host · $origin"
+                MediaKind.HLS -> "Streaming · $host · $origin"
+                MediaKind.DASH -> "Streaming DASH, aún no soportado"
+                MediaKind.IMAGE -> "${video.detail} · $host"
+            }
             label.text = "${video.name}\n$detail"
-            preview.visibility = if (stream) View.GONE else View.VISIBLE
+            preview.visibility = if (dash) View.GONE else View.VISIBLE
             preview.setOnClickListener { startActivity(PreviewActivity.intent(context, video)) }
         }
     }
